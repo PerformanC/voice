@@ -843,18 +843,14 @@ class Connection extends EventEmitter {
       }
     }, 15000)
 
-    this.ws = new WebSocket(`wss://${this.voiceServer.endpoint}/?v=8`, {
+    const ws = new WebSocket(`wss://${this.voiceServer.endpoint}/?v=8`, {
       headers: {
         'User-Agent': 'DiscordBot (https://github.com/PerformanC/voice, 2.3.0)'
       }
     })
+    this.ws = ws
 
-    // note: pwsl does not support binaryType as an option, since it will always deliver a Buffer no matter what.
-    // Bun uses nodebuffer. Leaving this commented out because Bun's global WS does have support for binaryType,
-    // so if a specific change is needed in the future, it's already documented here.
-    // this.ws.binaryType = 'arraybuffer'
-
-    this.ws.on('open', () => {
+    ws.on('open', () => {
       if (this.connectTimeout) {
         clearTimeout(this.connectTimeout)
         this.connectTimeout = null
@@ -879,7 +875,7 @@ class Connection extends EventEmitter {
       }
     })
 
-    this.ws.on('message', (data) => {
+    ws.on('message', (data) => {
       if (typeof data === 'string') {
         let payload;
         try {
@@ -1027,15 +1023,14 @@ class Connection extends EventEmitter {
       }
     })
 
-    this.ws.on('close', (code, reason) => {
-      if (!this.ws) return
+    ws.on('close', (code, reason) => {
+      if (this.ws !== ws) return
+
+      /* INFO: PWSL acknowledges peer close frames and disposes the socket itself. */
+      ws.removeAllListeners()
+      this.ws = null
 
       const closeCode = DISCORD_CLOSE_CODES[code]
-
-      if (this.connectTimeout) {
-        clearTimeout(this.connectTimeout)
-        this.connectTimeout = null
-      }
 
       if (closeCode?.reconnect) {
         this.emit(
@@ -1090,7 +1085,7 @@ class Connection extends EventEmitter {
       }
     })
 
-    this.ws.on('error', (error) => this.emit('error', error))
+    ws.on('error', (error) => this.emit('error', error))
   }
 
   _cleanupSSRCsForUserId(userId) {
@@ -1926,9 +1921,7 @@ class Connection extends EventEmitter {
       /* INFO: Remove listeners before close(), which can synchronously emit 'close' and trigger a reconnect during cleanup. */
       ws.removeAllListeners()
       try {
-        const closeCode =
-          code === 1005 || code === 1006 || code === 1015 ? 1000 : code
-        ws.close(closeCode, reason ?? 'Closing')
+        ws.close(code, reason)
       } catch {}
       this.ws = null
     }
