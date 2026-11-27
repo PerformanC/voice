@@ -851,6 +851,7 @@ class Connection extends EventEmitter {
     this.ws = ws
 
     ws.on('open', () => {
+      if (this.ws !== ws) return
       if (this.connectTimeout) {
         clearTimeout(this.connectTimeout)
         this.connectTimeout = null
@@ -876,6 +877,7 @@ class Connection extends EventEmitter {
     })
 
     ws.on('message', (data) => {
+      if (this.ws !== ws) return
       if (typeof data === 'string') {
         let payload;
         try {
@@ -1027,7 +1029,6 @@ class Connection extends EventEmitter {
       if (this.ws !== ws) return
 
       /* INFO: PWSL acknowledges peer close frames and disposes the socket itself. */
-      ws.removeAllListeners()
       this.ws = null
 
       const closeCode = DISCORD_CLOSE_CODES[code]
@@ -1085,7 +1086,9 @@ class Connection extends EventEmitter {
       }
     })
 
-    ws.on('error', (error) => this.emit('error', error))
+    ws.on('error', (error) => {
+      if (this.ws === ws) this.emit('error', error)
+    })
   }
 
   _cleanupSSRCsForUserId(userId) {
@@ -1918,12 +1921,11 @@ class Connection extends EventEmitter {
 
     const ws = this.ws
     if (ws) {
-      /* INFO: Remove listeners before close(), which can synchronously emit 'close' and trigger a reconnect during cleanup. */
-      ws.removeAllListeners()
+      /* INFO: Closing a pending upgrade can emit close or error. Keep the error listener attached and retire the socket first. */
+      this.ws = null
       try {
         ws.close(code, reason)
       } catch {}
-      this.ws = null
     }
 
     if (this.udp) {
