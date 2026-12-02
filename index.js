@@ -1132,9 +1132,11 @@ class Connection extends EventEmitter {
           } catch {}
         }
 
-        this.udp = dgram.createSocket('udp4')
+        const ws = this.ws
+        const udp = dgram.createSocket('udp4')
+        this.udp = udp
 
-        this.udp.on('message', (data) => {
+        udp.on('message', (data) => {
           if (data.length <= 12) return
 
           const rtpVersion = data[0] >> 6
@@ -1289,9 +1291,9 @@ class Connection extends EventEmitter {
           }
         })
 
-        this.udp.on('error', (error) => this.emit('error', error))
+        udp.on('error', (error) => this.emit('error', error))
 
-        this.udp.on('close', () => {
+        udp.on('close', () => {
           if (!this.ws) return
           this.emit(
             'error',
@@ -1302,10 +1304,13 @@ class Connection extends EventEmitter {
           this._destroy({ status: 'disconnected', reason: 'udp_closed' })
         })
 
+        /* INFO: A reconnect or a new Ready can replace either socket while UDP setup is pending. */
+        const isCurrentAttempt = () => this.ws === ws && this.udp === udp
         let serverInfo
         try {
           serverInfo = await this._ipDiscovery()
         } catch (error) {
+          if (!isCurrentAttempt()) return
           this.emit('error', new Error(`IP discovery failed: ${error.message}`))
           this._destroy(
             { status: 'disconnected', reason: 'ip_discovery_failed' },
@@ -1314,6 +1319,7 @@ class Connection extends EventEmitter {
           return
         }
 
+        if (!isCurrentAttempt()) return
         if (
           !serverInfo ||
           typeof serverInfo.ip !== 'string' ||
@@ -1336,10 +1342,9 @@ class Connection extends EventEmitter {
 
         try {
           await new Promise((resolve, reject) => {
-            const udp = this.udp
             const udpInfo = this.udpInfo
 
-            if (!udp || !udpInfo) {
+            if (!udpInfo) {
               reject(new Error('UDP socket not ready to connect'))
               return
             }
@@ -1350,6 +1355,7 @@ class Connection extends EventEmitter {
             })
           })
         } catch (error) {
+          if (!isCurrentAttempt()) return
           this.emit('error', new Error(`UDP connect failed: ${error.message}`))
           this._destroy(
             { status: 'disconnected', reason: 'udp_connect_failed' },
@@ -1358,6 +1364,7 @@ class Connection extends EventEmitter {
           return
         }
 
+        if (!isCurrentAttempt()) return
         if (this.udpKeepAliveInterval) clearInterval(this.udpKeepAliveInterval)
         this.udpKeepAliveInterval = setInterval(() => {
           this._sendUdpKeepAlive()
