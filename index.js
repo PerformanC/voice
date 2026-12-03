@@ -1598,15 +1598,22 @@ class Connection extends EventEmitter {
       }
     }
 
-    this._sendBuffer[0] = 0x80
-    this._sendBuffer[1] = 0x78
-    this._sendBuffer.writeUInt16BE(this.player.sequence, 2)
-    this._sendBuffer.writeUInt32BE(this.player.timestamp, 4)
-    this._sendBuffer.writeUInt32BE(udpInfo.ssrc, 8)
+    /* INFO: Size after DAVE, allowing for the RTP header, AEAD tag and nonce suffix. */
+    const requiredSize = 12 + chunk.length + 16 + 4
+    const sendBuffer =
+      requiredSize <= this._sendBuffer.length
+        ? this._sendBuffer
+        : Buffer.allocUnsafeSlow(requiredSize)
+
+    sendBuffer[0] = 0x80
+    sendBuffer[1] = 0x78
+    sendBuffer.writeUInt16BE(this.player.sequence, 2)
+    sendBuffer.writeUInt32BE(this.player.timestamp, 4)
+    sendBuffer.writeUInt32BE(udpInfo.ssrc, 8)
 
     this.nonceBuffer.writeUInt32BE(this.nonce, 0)
 
-    const header = this._sendBuffer.subarray(0, 12)
+    const header = sendBuffer.subarray(0, 12)
 
     switch (this.encryption) {
       case 'aead_aes256_gcm_rtpsize': {
@@ -1618,21 +1625,21 @@ class Connection extends EventEmitter {
         cipher.setAAD(header)
 
         const ciphertext = cipher.update(chunk)
-        ciphertext.copy(this._sendBuffer, 12)
+        ciphertext.copy(sendBuffer, 12)
         let off = 12 + ciphertext.length
 
         const final = cipher.final()
         if (final.length) {
-          final.copy(this._sendBuffer, off)
+          final.copy(sendBuffer, off)
           off += final.length
         }
 
         const authTag = cipher.getAuthTag()
-        authTag.copy(this._sendBuffer, off)
+        authTag.copy(sendBuffer, off)
         off += authTag.length
 
         const packetSize = off + 4
-        const packet = this._sendBuffer.subarray(0, packetSize)
+        const packet = sendBuffer.subarray(0, packetSize)
 
         packet.writeUInt32BE(this.nonce, off)
 
@@ -1645,7 +1652,7 @@ class Connection extends EventEmitter {
         const abytes = Sodium.ABYTES ?? 16
         const cipherLen = chunk.length + abytes
         const packetSize = 12 + cipherLen + 4
-        const packet = this._sendBuffer.subarray(0, packetSize)
+        const packet = sendBuffer.subarray(0, packetSize)
 
         const out = packet.subarray(12, 12 + cipherLen)
 
