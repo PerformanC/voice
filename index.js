@@ -93,6 +93,15 @@ function tryParseJSONFromBuffer(buf) {
   return null
 }
 
+function normalizeSSRC(ssrc) {
+  if (!Number.isInteger(ssrc) || ssrc < -0x80000000 || ssrc > 0xffffffff) {
+    return null
+  }
+
+  /* INFO: Preserve the bits of signed gateway SSRCs in the unsigned RTP format. */
+  return ssrc >>> 0
+}
+
 class VoiceMLS extends EventEmitter {
   constructor(protocolVersion, userId, channelId, MLS, options = {}) {
     super()
@@ -1118,8 +1127,16 @@ class Connection extends EventEmitter {
   async _handleJSON(payload, cb) {
     switch (payload.op) {
       case 2: {
+        const ssrc = normalizeSSRC(payload.d?.ssrc)
+        if (ssrc === null) {
+          this._destroy({ status: 'disconnected', reason: 'invalid_ssrc' }, false)
+          throw new RangeError(
+            'Voice Ready SSRC must be a signed or unsigned 32-bit integer'
+          )
+        }
+
         this.udpInfo = {
-          ssrc: payload.d.ssrc,
+          ssrc,
           ip: payload.d.ip,
           port: payload.d.port,
           secretKey: null
@@ -1426,20 +1443,23 @@ class Connection extends EventEmitter {
       }
 
       case 5: {
-        const ssrcVal = payload.d.ssrc
+        const ssrc = normalizeSSRC(payload.d?.ssrc)
+        /* INFO: A malformed Speaking update does not invalidate the connection. */
+        if (ssrc === null) break
+
         const uid5 = String(payload.d.user_id)
-        this.ssrcs.set(ssrcVal, {
+        this.ssrcs.set(ssrc, {
           userId: uid5,
-          stream: this.ssrcs.get(ssrcVal)?.stream ?? new PassThrough()
+          stream: this.ssrcs.get(ssrc)?.stream ?? new PassThrough()
         })
-        this._registerSSRC(ssrcVal)
+        this._registerSSRC(ssrc)
         let ssrcSet = this._userIdToSSRCs.get(uid5)
         if (!ssrcSet) {
           ssrcSet = new Set()
           this._userIdToSSRCs.set(uid5, ssrcSet)
         }
-        ssrcSet.add(ssrcVal)
-        this.emit('speakStart', uid5, ssrcVal)
+        ssrcSet.add(ssrc)
+        this.emit('speakStart', uid5, ssrc)
         break
       }
 
