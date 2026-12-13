@@ -182,10 +182,9 @@ class VoiceMLS extends EventEmitter {
     return keyPackage
   }
 
-  setExternalSender(externalSender) {
+  setExternalSender(nextExternalSender) {
     if (!this.session) throw new Error('No session available')
 
-    const nextExternalSender = Buffer.from(externalSender)
     if (
       this.externalSenderSet &&
       this.externalSender?.equals(nextExternalSender)
@@ -465,7 +464,8 @@ class Connection extends EventEmitter {
 
     this._recvNonce24 = Buffer.alloc(24)
     this._recvNonce12 = this._recvNonce24.subarray(0, 12)
-    this._sendBuffer = Buffer.allocUnsafe(1232)
+    /* INFO: Long-lived buffers must not pin the shared allocation pool. */
+    this._sendBuffer = Buffer.allocUnsafeSlow(1232)
 
     this._onUdpSend = (error) => {
       if (error) this.statistics.packetsLost++
@@ -482,7 +482,6 @@ class Connection extends EventEmitter {
 
     this.mlsSession = null
     this.mlsProtocolVersion = MLS_PROTOCOL_VERSION
-    this.pendingExternalSender = null
     this.lastExternalSender = null
     this.pendingProposals = []
     this.connectedUserIds = new Set()
@@ -502,6 +501,10 @@ class Connection extends EventEmitter {
 
     this._boundMarkAsStoppable = () => this._markAsStoppable()
     this._boundPacketInterval = this._packetInterval.bind(this)
+    /* INFO: A callback created in the close handler retains the previous ws. */
+    this._onReconnected = () => {
+      if (this.audioStream) this.unpause('reconnected')
+    }
   }
 
   static _createNonceBuffer(encryption) {
@@ -596,11 +599,9 @@ class Connection extends EventEmitter {
         })
       })
 
-      const ext = this.lastExternalSender ?? this.pendingExternalSender
-      if (ext) {
+      if (this.lastExternalSender) {
         try {
-          this.mlsSession.setExternalSender(ext)
-          this.pendingExternalSender = null
+          this.mlsSession.setExternalSender(this.lastExternalSender)
         } catch (e) {
           this.emit(
             'error',
@@ -680,7 +681,7 @@ class Connection extends EventEmitter {
     }
   }
 
-  _sendUdpKeepAlive() {
+  _sendUdpKeepAlive = () => {
     if (!this.udp || !this.udpInfo) return
 
     this._keepAliveBuffer.writeUInt32LE(this._keepAliveCounter, 0)
@@ -921,11 +922,12 @@ class Connection extends EventEmitter {
 
       switch (opcode) {
         case DAVE_OPCODES.EXTERNAL_SENDER: {
-          this.lastExternalSender = Buffer.from(payload)
+          this.lastExternalSender = Buffer.alloc(payload.length)
+          this.lastExternalSender.set(payload)
 
           if (this.mlsSession) {
             try {
-              this.mlsSession.setExternalSender(payload)
+              this.mlsSession.setExternalSender(this.lastExternalSender)
             } catch (e) {
               this.emit(
                 'error',
@@ -933,8 +935,6 @@ class Connection extends EventEmitter {
               )
             }
             this._drainBufferedProposals()
-          } else {
-            this.pendingExternalSender = Buffer.from(payload)
           }
           break
         }
@@ -1072,16 +1072,12 @@ class Connection extends EventEmitter {
         this.player.timestamp = savedTimestamp
 
         if (this.udp && this.udpInfo) {
-          this.udpKeepAliveInterval = setInterval(() => {
-            this._sendUdpKeepAlive()
-          }, 5000)
+          this.udpKeepAliveInterval = setInterval(this._sendUdpKeepAlive, 5000)
         }
 
         this._updatePlayerState({ status: 'idle', reason: 'reconnecting' })
 
-        this.connect(() => {
-          if (this.audioStream) this.unpause('reconnected')
-        }, true)
+        this.connect(this._onReconnected, true)
       } else {
         this._destroy(
           {
@@ -1321,13 +1317,15 @@ class Connection extends EventEmitter {
           this._destroy({ status: 'disconnected', reason: 'udp_closed' })
         })
 
-        /* INFO: A reconnect or a new Ready can replace either socket while UDP setup is pending. */
-        const isCurrentAttempt = () => this.ws === ws && this.udp === udp
+        /*
+          INFO: Either socket can change during setup. Keep these checks inline
+            so long-lived UDP listeners don't capture the old WebSocket.
+        */
         let serverInfo
         try {
           serverInfo = await this._ipDiscovery()
         } catch (error) {
-          if (!isCurrentAttempt()) return
+          if (this.ws !== ws || this.udp !== udp) return
           this.emit('error', new Error(`IP discovery failed: ${error.message}`))
           this._destroy(
             { status: 'disconnected', reason: 'ip_discovery_failed' },
@@ -1336,7 +1334,7 @@ class Connection extends EventEmitter {
           return
         }
 
-        if (!isCurrentAttempt()) return
+        if (this.ws !== ws || this.udp !== udp) return
         if (
           !serverInfo ||
           typeof serverInfo.ip !== 'string' ||
@@ -1372,7 +1370,7 @@ class Connection extends EventEmitter {
             })
           })
         } catch (error) {
-          if (!isCurrentAttempt()) return
+          if (this.ws !== ws || this.udp !== udp) return
           this.emit('error', new Error(`UDP connect failed: ${error.message}`))
           this._destroy(
             { status: 'disconnected', reason: 'udp_connect_failed' },
@@ -1381,11 +1379,9 @@ class Connection extends EventEmitter {
           return
         }
 
-        if (!isCurrentAttempt()) return
+        if (this.ws !== ws || this.udp !== udp) return
         if (this.udpKeepAliveInterval) clearInterval(this.udpKeepAliveInterval)
-        this.udpKeepAliveInterval = setInterval(() => {
-          this._sendUdpKeepAlive()
-        }, 5000)
+        this.udpKeepAliveInterval = setInterval(this._sendUdpKeepAlive, 5000)
 
         this._wsSendJSON(1, {
           protocol: 'udp',
@@ -1410,7 +1406,9 @@ class Connection extends EventEmitter {
           this.nonceBuffer = Connection._createNonceBuffer(this.encryption)
         }
 
-        this.udpInfo.secretKey = Buffer.from(payload.d.secret_key)
+        const key = Buffer.alloc(payload.d.secret_key.length)
+        key.set(payload.d.secret_key)
+        this.udpInfo.secretKey = key
 
         // New Session Description -> new secret key
         // so reset it to 0 to start a new fresh sequence.
@@ -1437,7 +1435,9 @@ class Connection extends EventEmitter {
         if (cb) cb()
 
         this._updateState({ status: 'connected' })
-        this._updatePlayerState({ status: 'idle', reason: 'connected' })
+        if (!this.audioStream) {
+          this._updatePlayerState({ status: 'idle', reason: 'connected' })
+        }
 
         break
       }
@@ -1497,7 +1497,9 @@ class Connection extends EventEmitter {
         }
         if (cb) cb()
         this._updateState({ status: 'connected' })
-        this._updatePlayerState({ status: 'idle', reason: 'reconnected' })
+        if (!this.audioStream) {
+          this._updatePlayerState({ status: 'idle', reason: 'reconnected' })
+        }
         break
       }
 
@@ -1988,7 +1990,6 @@ class Connection extends EventEmitter {
       this.mlsSession = null
     }
 
-    this.pendingExternalSender = null
     this.lastExternalSender = null
     this.pendingProposals = []
     this.connectedUserIds.clear()
@@ -2018,7 +2019,6 @@ class Connection extends EventEmitter {
       this.mlsSession = null
     }
 
-    this.pendingExternalSender = null
     this.lastExternalSender = null
     this.pendingProposals = []
     this.connectedUserIds.clear()
