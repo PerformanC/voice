@@ -1731,17 +1731,10 @@ class Connection extends EventEmitter {
       }
 
       if (oldAudioStream && this.playTimeout) {
-        clearTimeout(this.playTimeout)
-        this.playTimeout = null
-
-        if (this.challengeTimeout) {
-          clearTimeout(this.challengeTimeout)
-          this.challengeTimeout = null
-        }
-
         this.statistics = { packetsSent: 0, packetsLost: 0, packetsExpected: 0 }
       }
 
+      this.cancelPlaybackTimers()
       this.audioStream = audioStream
       this.unpause('requested')
     })
@@ -1776,18 +1769,18 @@ class Connection extends EventEmitter {
     sendNextSilence()
   }
 
-  stop(reason) {
-    this._stopSilenceKeepalive()
-
+  cancelPlaybackTimers() {
     if (this.playTimeout) {
       clearTimeout(this.playTimeout)
       this.playTimeout = null
     }
+    this._clearChallengeTimeout()
+  }
 
-    if (this.challengeTimeout) {
-      clearTimeout(this.challengeTimeout)
-      this.challengeTimeout = null
-    }
+  stop(reason) {
+    this._stopSilenceKeepalive()
+
+    this.cancelPlaybackTimers()
 
     if (this.audioStream) {
       this.audioStream.removeListener(
@@ -1809,15 +1802,7 @@ class Connection extends EventEmitter {
   pause(reason) {
     this._updatePlayerState({ status: 'idle', reason: reason ?? 'paused' })
 
-    if (this.playTimeout) {
-      clearTimeout(this.playTimeout)
-      this.playTimeout = null
-    }
-
-    if (this.challengeTimeout) {
-      clearTimeout(this.challengeTimeout)
-      this.challengeTimeout = null
-    }
+    this.cancelPlaybackTimers()
 
     this._sendSilenceFrames()
   }
@@ -1879,6 +1864,8 @@ class Connection extends EventEmitter {
     this._updatePlayerState({ status: 'playing', reason: reason ?? 'unpaused' })
     this._setSpeaking(1 << 0)
 
+    if (this.playTimeout) return
+
     const now = performance.now()
     if (this.player.lastPacketTime) {
       const gap = now - this.player.lastPacketTime
@@ -1917,15 +1904,7 @@ class Connection extends EventEmitter {
       this._silenceFrameTimeout = null
     }
 
-    if (this.playTimeout) {
-      clearTimeout(this.playTimeout)
-      this.playTimeout = null
-    }
-
-    if (this.challengeTimeout) {
-      clearTimeout(this.challengeTimeout)
-      this.challengeTimeout = null
-    }
+    this.cancelPlaybackTimers()
 
     if (this.connectTimeout) {
       clearTimeout(this.connectTimeout)
